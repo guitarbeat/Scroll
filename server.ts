@@ -3,47 +3,23 @@ dotenv.config();
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import Ably from "ably";
+import ablyTokenHandler from "./api/ably-token.js";
+import sessionHandler from "./api/session.js";
 import syncStateHandler from "./api/sync-state.js";
 
+// Local development / self-hosted server. Mirrors the Vercel functions in api/.
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
-  // Use a large JSON body size limit since tldraw snapshots can contain many shapes
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ limit: "50mb", extended: true }));
+  app.disable("x-powered-by");
+  // Sync deltas are validated to <= 1 MB; images are compressed client-side.
+  app.use(express.json({ limit: "1mb" }));
 
-  // API to handle client-side database synchronization (Redis/KV)
-  app.all("/api/sync-state", syncStateHandler);
+  app.all("/api/session", (req, res) => sessionHandler(req, res));
+  app.all("/api/sync-state", (req, res) => syncStateHandler(req, res));
+  app.all("/api/ably-token", (req, res) => ablyTokenHandler(req, res));
 
-  // API to mint Ably tokens for client-side realtime features
-  app.all("/api/ably-token", async (req, res) => {
-    const apiKey = process.env.ABLY_API_KEY;
-    if (!apiKey) {
-      console.warn("[Server] ABLY_API_KEY is not configured.");
-      return res.status(500).json({ error: "ABLY_API_KEY not configured" });
-    }
-
-    try {
-      const rest = new Ably.Rest(apiKey);
-      const clientId = req.query?.clientId || req.body?.clientId || `anon-${Date.now()}`;
-      const tokenRequest = await rest.auth.createTokenRequest({
-        clientId: String(clientId),
-        capability: {
-          "scroll:shapes":  ["publish", "subscribe", "history"],
-          "scroll:cursors": ["publish", "subscribe", "presence"],
-        },
-        ttl: 3_600_000, // 1 hour
-      });
-      res.json(tokenRequest);
-    } catch (err: any) {
-      console.error("[Server] Error creating Ably token request:", err);
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -52,17 +28,16 @@ async function startServer() {
     app.use(vite.middlewares);
     console.log("[Server] Started Vite development middleware");
   } else {
-    // Serve production build static files
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
     console.log("[Server] Serving production static files from dist/");
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[Server] Scriptorium Server running on http://localhost:${PORT}`);
+    console.log("[Server] Scroll running on http://localhost:" + PORT);
   });
 }
 

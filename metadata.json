@@ -1,8 +1,6 @@
 {
   "name": "Scriptorium",
-  "description": "A collaborative medieval-themed canvas for scroll scribing and sketching, integrated with real-time parchment simulations and Ably synchronizations.",
+  "description": "A collaborative medieval-themed canvas for scroll scribing and sketching, with real-time Ably sync and a shared-passcode gate.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": []
 }

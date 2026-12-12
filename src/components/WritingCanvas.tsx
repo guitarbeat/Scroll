@@ -1,5 +1,8 @@
 import React, { useEffect } from "react";
 import Ably from "ably";
+import { getAblyClient } from "../lib/ably";
+import { notifyUnauthorized, showNotice } from "../lib/events";
+import { compressImageFile } from "../lib/imageCompression";
 import {
   Tldraw,
   useEditor,
@@ -34,21 +37,11 @@ function getStableSessionColor(id: string): { name: string; hex: string } {
 
 const SESSION_COLOR = getStableSessionColor(SESSION_ID);
 
-// ---------------------------------------------------------------------------
-// Ably singleton — one connection shared for the whole app lifetime
-// ---------------------------------------------------------------------------
-let ablyClient: Ably.Realtime | null = null;
-function getAblyClient(): Ably.Realtime {
-  if (ablyClient) return ablyClient;
-  ablyClient = new Ably.Realtime({
-    authUrl: "/api/ably-token",
-    authParams: { clientId: SESSION_ID },
-    clientId: SESSION_ID,
-    disconnectedRetryTimeout: 10000,
-    suspendedRetryTimeout: 20000,
-  });
-  return ablyClient;
-}
+// Ably messages are capped at 64 KiB; stay under it with headroom.
+const ABLY_MAX_MESSAGE_CHARS = 60_000;
+// Replay at most one page of recent Ably history on load (Redis is the source of truth).
+const HISTORY_REPLAY_LIMIT = 100;
+const HISTORY_REPLAY_WINDOW_MS = 30 * 60_000;
 
 // ---------------------------------------------------------------------------
 // Coordinate helpers — all shapes and cursors stored in page space (virtual
@@ -72,63 +65,61 @@ function pageToScreen(editor: Editor, pageX: number, pageY: number) {
   }
 }
 
-export function insertImageFileOntoScroll(editor: Editor, file: File) {
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    const src = ev.target?.result as string;
-    if (!src) return;
-    const img = new Image();
-    img.onload = () => {
-      let w = img.width,
-        h = img.height;
-      const max = 440;
-      if (w > max || h > max) {
-        const r = Math.min(max / w, max / h);
-        w = Math.round(w * r);
-        h = Math.round(h * r);
-      }
-      const randId = Math.random().toString(36).slice(2, 11);
-      const assetId = ("asset:" + randId) as any;
-      const shapeId = createShapeId(randId);
-      try {
-        (editor as any).updateViewportScreenBounds?.();
-      } catch (_) {}
-      const centerPage = screenToPage(
-        editor,
-        window.innerWidth / 2,
-        window.innerHeight * 0.44
-      );
-      editor.run(() => {
-        editor.createAssets([
-          {
-            id: assetId,
-            type: "image",
-            typeName: "asset",
-            props: {
-              name: file.name || "parchment-image.png",
-              src,
-              w,
-              h,
-              mimeType: file.type || "image/png",
-            },
-          } as any,
-        ]);
-        editor.createShapes([
-          {
-            id: shapeId,
-            type: "image",
-            x: Math.max(24, Math.min(776 - w, centerPage.x - w / 2)),
-            y: Math.max(24, centerPage.y - h / 2),
-            props: { assetId, w, h },
-          } as any,
-        ]);
-        editor.setCurrentTool("select");
-        editor.select(shapeId);
-      });
-    };
-    img.src = src;
-  };
-  reader.readAsDataURL(file);
+export async function insertImageFileOntoScroll(editor: Editor, file: File): Promise<void> {
+  let image;
+  try {
+    image = await compressImageFile(file);
+  } catch (err) {
+    console.warn("[scroll] image rejected:", err);
+    showNotice(err instanceof Error ? err.message : "That image couldn't be added.");
+    return;
+  }
+  const { src, w, h, mimeType } = image;
+  const randId = Math.random().toString(36).slice(2, 11);
+  const assetId = ("asset:" + randId) as any;
+  const shapeId = createShapeId(randId);
+  try {
+    (editor as any).updateViewportScreenBounds?.();
+  } catch (err) {
+    console.warn("[scroll] viewport refresh failed", err);
+  }
+  const centerPage = screenToPage(
+    editor,
+    window.innerWidth / 2,
+    window.innerHeight * 0.44
+  );
+  try {
+    editor.run(() => {
+      editor.createAssets([
+        {
+          id: assetId,
+          type: "image",
+          typeName: "asset",
+          props: {
+            name: file.name || "parchment-image",
+            src,
+            w,
+            h,
+            mimeType,
+          },
+        } as any,
+      ]);
+      editor.createShapes([
+        {
+          id: shapeId,
+          type: "image",
+          x: Math.max(24, Math.min(776 - w, centerPage.x - w / 2)),
+          y: Math.max(24, centerPage.y - h / 2),
+          props: { assetId, w, h },
+        } as any,
+      ]);
+      editor.setCurrentTool("select");
+      editor.select(shapeId);
+    });
+  } catch (err) {
+    console.error("[scroll] failed to place image", err);
+    showNotice("That image couldn't be placed on the scroll.");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -145,19 +136,15 @@ export interface RemoteCursor {
 
 function GhostCursors({
   cursors,
-  mySessionId,
   editor,
 }: {
   cursors: Record<string, RemoteCursor>;
-  mySessionId: string;
   editor: Editor | null;
 }) {
   const [, tick] = React.useReducer((n) => n + 1, 0);
   const hasCursors =
     editor != null &&
-    Object.keys(cursors).some(
-      (sid) => sid !== mySessionId && Date.now() - cursors[sid].ts < 15_000
-    );
+    Object.values(cursors).some((c) => Date.now() - c.ts < 15_000);
 
   useEffect(() => {
     if (!hasCursors) return;
@@ -173,11 +160,7 @@ function GhostCursors({
   if (!editor) return null;
   const now = Date.now();
   const entries = Object.entries(cursors).filter(
-    ([sid, c]) =>
-      sid !== mySessionId &&
-      now - c.ts < 15_000 &&
-      c.pageX >= 0 &&
-      c.pageY >= 0
+    ([, c]) => now - c.ts < 15_000 && c.pageX >= 0 && c.pageY >= 0
   );
   if (entries.length === 0) return null;
 
@@ -342,13 +325,20 @@ function CommunalSync({
       typeof r.id === "string" &&
       (r.typeName === "shape" || r.typeName === "asset");
 
+    let cacheWarningShown = false;
     const saveLocalCache = () => {
       try {
         localStorage.setItem(
           LOCAL_CACHE_KEY,
           JSON.stringify(localShapeCacheRef.current)
         );
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[scroll] local cache write failed", err);
+        if (!cacheWarningShown) {
+          cacheWarningShown = true;
+          showNotice("This browser's local cache is full. Your work is still saved online.", "info");
+        }
+      }
     };
 
     // 0. Instant hydrate from localStorage so reload feels 0ms fast
@@ -387,9 +377,13 @@ function CommunalSync({
         };
         const accumulatedDeleted: Set<string> = new Set();
 
-        // 1. Fetch durable state from server (/api/sync-state -> Redis or server memory)
+        // 1. Fetch durable state from server (/api/sync-state -> Redis)
         try {
-          const res = await fetch("/api/sync-state");
+          const res = await fetch("/api/sync-state", { credentials: "same-origin", cache: "no-store" });
+          if (res.status === 401) {
+            notifyUnauthorized();
+            return;
+          }
           if (res.ok) {
             const data = await res.json();
             if (data && data.shapes) {
@@ -407,48 +401,50 @@ function CommunalSync({
                 }
               }
             }
+          } else {
+            console.warn("[scroll] archive load failed with status", res.status);
+            showNotice("Couldn't reach the scroll's archive. Showing your local copy for now.");
           }
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[scroll] archive load failed", err);
+          showNotice("Couldn't reach the scroll's archive. Showing your local copy for now.");
+        }
 
-        // 2. Replay recent Ably history if connected
+        // 2. Replay one bounded page of recent Ably history (changes newer than
+        //    the last Redis save). Older history is already in Redis.
         try {
-          let historyPage = await shapesChannel.history({
-            limit: 100,
+          const historyPage = await shapesChannel.history({
+            limit: HISTORY_REPLAY_LIMIT,
             direction: "forwards",
+            start: Date.now() - HISTORY_REPLAY_WINDOW_MS,
           });
-          while (historyPage) {
-            const items = historyPage.items || [];
-            for (const msg of items) {
-              if (msg.name === "delta" && msg.data) {
-                const { upserted = {}, deleted = [] } = msg.data as {
-                  upserted: Record<string, any>;
-                  deleted: any[];
-                };
-                if (upserted && typeof upserted === "object") {
-                  for (const [id, record] of Object.entries(upserted)) {
-                    if (typeof id === "string" && isShapeRecord(record)) {
-                      accumulatedShapes[id] = record;
-                      accumulatedDeleted.delete(id);
-                    }
+          for (const msg of historyPage.items || []) {
+            if (msg.name === "delta" && msg.data) {
+              const { upserted = {}, deleted = [] } = msg.data as {
+                upserted: Record<string, any>;
+                deleted: any[];
+              };
+              if (upserted && typeof upserted === "object") {
+                for (const [id, record] of Object.entries(upserted)) {
+                  if (typeof id === "string" && isShapeRecord(record)) {
+                    accumulatedShapes[id] = record;
+                    accumulatedDeleted.delete(id);
                   }
                 }
-                if (Array.isArray(deleted)) {
-                  for (const id of deleted) {
-                    if (typeof id === "string") {
-                      delete accumulatedShapes[id];
-                      accumulatedDeleted.add(id);
-                    }
+              }
+              if (Array.isArray(deleted)) {
+                for (const id of deleted) {
+                  if (typeof id === "string") {
+                    delete accumulatedShapes[id];
+                    accumulatedDeleted.add(id);
                   }
                 }
               }
             }
-            if (historyPage.hasNext?.()) {
-              historyPage = await historyPage.next();
-            } else {
-              break;
-            }
           }
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[scroll] Ably history replay failed", err);
+        }
 
         const toPut = Object.values(accumulatedShapes).filter(isShapeRecord);
         if (toPut.length > 0) {
@@ -548,6 +544,12 @@ function CommunalSync({
     let saveRedisTimeout: any = null;
 
     // O(1) incremental Ably publish — only inspects shapes marked dirty since last publish!
+    let oversizeWarningShown = false;
+    const publishDelta = (upserted: Record<string, any>, deleted: string[]) => {
+      shapesChannel.publish("delta", { upserted, deleted }).catch((err: unknown) => {
+        console.warn("[scroll] Ably publish failed", err);
+      });
+    };
     const publishDiffAbly = () => {
       if (!editor) return;
       const upserted: Record<string, any> = {};
@@ -564,7 +566,9 @@ function CommunalSync({
               lastSentAblyRef.current[id] = serialized;
             }
           }
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[scroll] could not read record", id, err);
+        }
       }
 
       for (const id of Array.from(dirtyAblyDeletesRef.current)) {
@@ -574,12 +578,46 @@ function CommunalSync({
       }
 
       if (Object.keys(upserted).length === 0 && deletedIds.length === 0) return;
-      try {
-        shapesChannel.publish("delta", { upserted, deleted: deletedIds });
-      } catch (_) {}
+
+      if (JSON.stringify({ upserted, deleted: deletedIds }).length <= ABLY_MAX_MESSAGE_CHARS) {
+        publishDelta(upserted, deletedIds);
+        return;
+      }
+      // Too big for one message: send records one at a time. A single record
+      // over the limit (e.g. a legacy full-size image) is persisted via
+      // /api/sync-state only and reaches others when they next load.
+      if (deletedIds.length > 0) publishDelta({}, deletedIds);
+      for (const [id, record] of Object.entries(upserted)) {
+        if (JSON.stringify(record).length <= ABLY_MAX_MESSAGE_CHARS) {
+          publishDelta({ [id]: record }, []);
+        } else if (!oversizeWarningShown) {
+          oversizeWarningShown = true;
+          showNotice("A large item was saved, but others will see it after they reload.", "info");
+        }
+      }
     };
 
-    // O(1) incremental Redis + LocalStorage persistence
+    // O(1) incremental Redis + LocalStorage persistence, with retry on failure
+    let saveFailures = 0;
+    const scheduleSave = (delayMs: number) => {
+      if (saveRedisTimeout) clearTimeout(saveRedisTimeout);
+      saveRedisTimeout = setTimeout(saveToRedis, delayMs);
+    };
+    const requeue = (upsertIds: string[], deletedIds: string[]) => {
+      for (const id of upsertIds) {
+        delete lastSavedRedisRef.current[id];
+        if (!dirtyRedisDeletesRef.current.has(id)) dirtyRedisUpsertsRef.current.add(id);
+      }
+      for (const id of deletedIds) {
+        let stillGone = true;
+        try {
+          stillGone = editor.store.get(id as any) === undefined;
+        } catch {
+          stillGone = true;
+        }
+        if (stillGone && !dirtyRedisUpsertsRef.current.has(id)) dirtyRedisDeletesRef.current.add(id);
+      }
+    };
     const saveToRedis = async () => {
       if (!editor) return;
       const upserted: Record<string, any> = {};
@@ -597,7 +635,9 @@ function CommunalSync({
               lastSavedRedisRef.current[id] = serialized;
             }
           }
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[scroll] could not read record", id, err);
+        }
       }
 
       for (const id of Array.from(dirtyRedisDeletesRef.current)) {
@@ -609,18 +649,42 @@ function CommunalSync({
 
       saveLocalCache();
 
-      if (Object.keys(upserted).length === 0 && deletedIds.length === 0) return;
+      const upsertIds = Object.keys(upserted);
+      if (upsertIds.length === 0 && deletedIds.length === 0) return;
 
+      let status = 0;
       try {
-        await fetch("/api/sync-state", {
+        const res = await fetch("/api/sync-state", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            upserted,
-            deleted: deletedIds,
-          }),
+          body: JSON.stringify({ upserted, deleted: deletedIds }),
         });
-      } catch (_) {}
+        status = res.status;
+        if (res.ok) {
+          if (saveFailures > 0) showNotice("Your changes are saved again.", "info");
+          saveFailures = 0;
+          return;
+        }
+      } catch (err) {
+        console.warn("[scroll] save failed", err);
+      }
+
+      if (status === 401) {
+        requeue(upsertIds, deletedIds);
+        notifyUnauthorized();
+        return;
+      }
+      if (status === 400 || status === 413) {
+        // The server rejected this batch as invalid; retrying won't help.
+        console.error("[scroll] save rejected with status", status);
+        showNotice("Some changes couldn't be saved because they were too large or malformed.");
+        return;
+      }
+      saveFailures += 1;
+      requeue(upsertIds, deletedIds);
+      showNotice("Couldn't save your latest changes. Retrying…");
+      scheduleSave(Math.min(30_000, 2_000 * 2 ** (saveFailures - 1)));
     };
 
     const unsubscribeStore = editor.store.listen((entry: any) => {
@@ -674,13 +738,14 @@ function CommunalSync({
     const syncCursors = (members: Ably.PresenceMessage[]) => {
       for (const key of Object.keys(cursorsMap)) delete cursorsMap[key];
       let otherCount = 0;
+      const myConnectionId = ably.connection.id;
       for (const m of members) {
-        if (m.clientId === SESSION_ID) continue;
+        if (m.connectionId === myConnectionId) continue;
         otherCount++;
         const d = m.data as any;
         if (!d || d.pageX === undefined || d.pageY === undefined) continue;
-        cursorsMap[m.clientId] = {
-          sessionId: m.clientId,
+        cursorsMap[m.connectionId] = {
+          sessionId: m.connectionId,
           pageX: d.pageX,
           pageY: d.pageY,
           color: d.color ?? "#cca162",
@@ -1623,7 +1688,7 @@ export default function WritingCanvas({
         const file = item.getAsFile();
         if (!file) continue;
         e.preventDefault();
-        insertImageFileOntoScroll(editor, file);
+        void insertImageFileOntoScroll(editor, file);
       }
     };
     container.addEventListener("paste", handlePaste);
@@ -1794,11 +1859,12 @@ export default function WritingCanvas({
       placeQuickNoteAt(e.clientX, e.clientY);
     };
 
+    // Non-passive (scoped to the canvas) so pinch/scroll gestures can preventDefault.
     container.addEventListener("touchstart", onTouchStart, {
-      passive: true,
+      passive: false,
     });
     container.addEventListener("touchmove", onTouchMove, {
-      passive: true,
+      passive: false,
     });
     container.addEventListener("touchend", onTouchEnd, { passive: true });
     container.addEventListener("touchcancel", onTouchEnd, { passive: true });
@@ -1825,10 +1891,7 @@ export default function WritingCanvas({
       }}
     >
       <Tldraw
-        licenseKey={
-          (import.meta as any).env.VITE_TLDRAW_LICENSE_KEY ||
-          "tldraw-2026-07-16/WyJSbno4UEg5NyIsWyIqIl0sMTYsIjIwMjYtMDctMTYiXQ.LQDDOTuUGf1MoAbBi9VJ51zhvlQVtcKPlTex82YLal0mcUXaEtekcMIvYoFN1PWjgYKHwn2exAEh0CQf2EaOiQ"
-        }
+        licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY || undefined}
         autoFocus={false}
         hideUi={true}
       >
@@ -1844,11 +1907,7 @@ export default function WritingCanvas({
 
       <InkSoakFilterDef />
 
-      <GhostCursors
-        cursors={remoteCursors}
-        mySessionId={SESSION_ID}
-        editor={editor}
-      />
+      <GhostCursors cursors={remoteCursors} editor={editor} />
 
       <Loupe stateRef={loupeRef} />
     </div>

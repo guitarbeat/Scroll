@@ -1,33 +1,48 @@
 import Ably from "ably";
+import type { TokenParams } from "ably";
+import { requireSession } from "../lib/auth.js";
+import { getClientIp, methodNotAllowed, type ApiRequest, type ApiResponse } from "../lib/http.js";
+import { checkRateLimit, enforceRateLimit } from "../lib/rateLimit.js";
 
-// Serverless endpoint that mints a short-lived Ably token for the browser.
-// The secret API key never leaves the server; the browser gets a token that
-// can only publish/subscribe — it cannot manage the account.
-export default async function handler(req: any, res: any) {
-  if (req.method !== "GET" && req.method !== "POST") {
-    res.setHeader("Allow", "GET, POST");
-    return res.status(405).json({ error: "Method Not Allowed" });
-  }
+export const SHAPES_CHANNEL = "scroll:shapes";
+export const CURSORS_CHANNEL = "scroll:cursors";
+
+/**
+ * Token parameters for an authenticated scribe. The clientId is derived from
+ * the signed session, never from client input. History is only needed on the
+ * shapes channel (short replay on load); cursors only use presence.
+ */
+export function buildTokenParams(sessionSub: string) {
+  const params = {
+    clientId: "scribe-" + sessionSub,
+    capability: {
+      [SHAPES_CHANNEL]: ["publish", "subscribe", "history"],
+      [CURSORS_CHANNEL]: ["presence", "subscribe"],
+    },
+    ttl: 3_600_000, // 1 hour
+  } satisfies TokenParams;
+  return params;
+}
+
+// Mints a short-lived Ably token request for the browser. The secret API key
+// never leaves the server.
+export default async function handler(req: ApiRequest, res: ApiResponse) {
+  res.setHeader("Cache-Control", "no-store");
+  if (req.method !== "GET" && req.method !== "POST") return methodNotAllowed(res, ["GET", "POST"]);
+
+  const session = requireSession(req, res);
+  if (!session) return;
+  if (!enforceRateLimit(res, checkRateLimit("ably:" + session.sub + ":" + getClientIp(req), 30, 10 * 60_000))) return;
 
   const apiKey = process.env.ABLY_API_KEY;
-  if (!apiKey) {
-    return res.status(500).json({ error: "ABLY_API_KEY not configured" });
-  }
+  if (!apiKey) return res.status(500).json({ error: "ABLY_API_KEY not configured" });
 
   try {
     const rest = new Ably.Rest(apiKey);
-    const clientId = req.query?.clientId || `anon-${Date.now()}`;
-    const tokenRequest = await rest.auth.createTokenRequest({
-      clientId: String(clientId),
-      capability: {
-        "scroll:shapes":  ["publish", "subscribe", "history"],
-        "scroll:cursors": ["publish", "subscribe", "presence"],
-      },
-      ttl: 3_600_000, // 1 hour
-    });
+    const tokenRequest = await rest.auth.createTokenRequest(buildTokenParams(session.sub));
     return res.status(200).json(tokenRequest);
-  } catch (err: any) {
+  } catch (err) {
     console.error("[ably-token] Error creating token request:", err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: "Could not create realtime token" });
   }
 }
